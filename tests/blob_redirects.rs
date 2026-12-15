@@ -68,16 +68,15 @@ fn redirect_to(target: String) -> Mock {
         .respond_with(ResponseTemplate::new(307).insert_header("location", target))
 }
 
-async fn read_bytes(layer: &Pull) -> Result<()> {
-    try_join_all((0..64).map(|i| async move {
-        let BlobResponse::Partial(stream) = layer.read(i * 4, 4).await? else {
-            anyhow::bail!("expected a partial response");
-        };
-        let out = stream.stream.map_ok(|b| b.to_vec()).try_concat().await?;
-        assert_eq!(out, (i * 4..i * 4 + 4).map(|b| b as u8).collect::<Vec<_>>());
-        anyhow::Ok(())
-    }))
-    .await?;
+async fn check_range(layer: &Pull, offset: u64) -> Result<()> {
+    let BlobResponse::Partial(stream) = layer.read(offset, 4).await? else {
+        anyhow::bail!("expected a partial response");
+    };
+    let out = stream.stream.map_ok(|b| b.to_vec()).try_concat().await?;
+    assert_eq!(
+        out,
+        (offset..offset + 4).map(|b| b as u8).collect::<Vec<_>>()
+    );
     Ok(())
 }
 
@@ -100,7 +99,7 @@ fn range_response(request: &Request) -> ResponseTemplate {
 }
 
 #[tokio::test]
-async fn reuse_redirect_for_concurrent_ranges() -> Result<()> {
+async fn reuse_footer_redirect_for_index_and_concurrent_ranges() -> Result<()> {
     let registry = MockServer::start().await;
     let storage = MockServer::start().await;
     redirect_to(format!("{}/layer?signature=secret", storage.uri()))
@@ -108,7 +107,11 @@ async fn reuse_redirect_for_concurrent_ranges() -> Result<()> {
         .mount(&registry)
         .await;
     serve_ranges().expect(64).mount(&storage).await;
-    read_bytes(&Pull::new(&registry).await?).await?;
+    let pull = Pull::new(&registry).await?;
+    // Read the footer and index before requesting the file ranges in parallel.
+    check_range(&pull, 252).await?;
+    check_range(&pull, 248).await?;
+    try_join_all((0..62).map(|i| check_range(&pull, i * 4))).await?;
     // One authentication challenge and one blob request.
     assert_eq!(registry.received_requests().await.unwrap().len(), 2);
     for request in storage.received_requests().await.unwrap() {
@@ -116,36 +119,6 @@ async fn reuse_redirect_for_concurrent_ranges() -> Result<()> {
         assert!(!request.headers.contains_key("authorization"));
     }
     Ok(())
-}
-
-#[tokio::test]
-async fn share_redirect_refresh_on_forbidden() -> Result<()> {
-    let registry = MockServer::start().await;
-    let storage = MockServer::start().await;
-    redirect_to(format!("{}/expired", storage.uri()))
-        .up_to_n_times(1)
-        .expect(1)
-        .mount(&registry)
-        .await;
-    redirect_to(format!("{}/layer", storage.uri()))
-        .expect(1)
-        .mount(&registry)
-        .await;
-    // The URL works for the footer, then expires before concurrent file reads.
-    Mock::given(path("/expired"))
-        .respond_with(range_response)
-        .up_to_n_times(1)
-        .expect(1)
-        .mount(&storage)
-        .await;
-    Mock::given(path("/expired"))
-        .respond_with(ResponseTemplate::new(403).insert_header("connection", "close"))
-        .mount(&storage)
-        .await;
-    serve_ranges().expect(64).mount(&storage).await;
-    let pull = Pull::new(&registry).await?;
-    pull.read(252, 4).await?;
-    read_bytes(&pull).await
 }
 
 #[tokio::test]
@@ -171,44 +144,6 @@ async fn reject_wrong_range_without_exposing_url() -> Result<()> {
 }
 
 #[tokio::test]
-async fn share_failed_refresh() -> Result<()> {
-    for status in [429, 503] {
-        assert_shared_failure(status).await?;
-    }
-    Ok(())
-}
-
-async fn assert_shared_failure(status: u16) -> Result<()> {
-    let registry = MockServer::start().await;
-    let storage = MockServer::start().await;
-    redirect_to(format!("{}/expired?signature=secret", storage.uri()))
-        .up_to_n_times(1)
-        .expect(1)
-        .mount(&registry)
-        .await;
-    Mock::given(method("GET"))
-        .and(header_exists("authorization"))
-        .respond_with(ResponseTemplate::new(status))
-        .expect(1)
-        .mount(&registry)
-        .await;
-    Mock::given(path("/expired"))
-        .respond_with(ResponseTemplate::new(403).insert_header("connection", "close"))
-        .mount(&storage)
-        .await;
-    let layer = Pull::new(&registry).await?;
-    for result in futures_util::future::join_all((0..16).map(|i| layer.read(i, 1))).await {
-        let error = result.err().context("expected refresh failure")?;
-        assert!(matches!(
-            error.downcast_ref::<OciDistributionError>(),
-            Some(OciDistributionError::ServerError { code, .. }) if *code == status
-        ));
-        assert!(!format!("{error:?}").contains("secret"));
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn read_directly_when_registry_serves_ranges() -> Result<()> {
     let registry = MockServer::start().await;
     Mock::given(header_exists("authorization"))
@@ -216,7 +151,9 @@ async fn read_directly_when_registry_serves_ranges() -> Result<()> {
         .expect(64)
         .mount(&registry)
         .await;
-    read_bytes(&Pull::new(&registry).await?).await
+    let pull = Pull::new(&registry).await?;
+    try_join_all((0..64).map(|i| check_range(&pull, i * 4))).await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -276,26 +213,31 @@ async fn check_manifest_size_on_cached_range() -> Result<()> {
 }
 
 #[tokio::test]
-async fn persistent_storage_denial_refreshes_once_and_redacts_errors() -> Result<()> {
+async fn cached_storage_denial_is_redacted_without_retrying_the_registry() -> Result<()> {
     let registry = MockServer::start().await;
     let storage = MockServer::start().await;
     redirect_to(format!("{}/layer?signature=secret", storage.uri()))
-        .expect(2)
+        .expect(1)
         .mount(&registry)
+        .await;
+    serve_ranges()
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&storage)
         .await;
     Mock::given(path("/layer"))
         .respond_with(ResponseTemplate::new(403).set_body_string("signature=secret"))
+        .expect(1)
         .mount(&storage)
         .await;
     let pull = Pull::new(&registry).await?;
-    for _ in 0..3 {
-        let error = pull.read(4, 4).await.err().context("denied")?;
-        assert!(matches!(
-            error.downcast_ref::<OciDistributionError>(),
-            Some(OciDistributionError::ServerError { code: 403, .. })
-        ));
-        assert!(!format!("{error:?}").contains("secret"));
-    }
+    check_range(&pull, 252).await?;
+    let error = pull.read(4, 4).await.err().context("expected denial")?;
+    assert!(matches!(
+        error.downcast_ref::<OciDistributionError>(),
+        Some(OciDistributionError::ServerError { code: 403, .. })
+    ));
+    assert!(!format!("{error:?}").contains("secret"));
     Ok(())
 }
 
@@ -318,28 +260,28 @@ async fn same_digest_in_another_repository_needs_its_own_redirect() -> Result<()
 }
 
 #[tokio::test]
-async fn share_throttled_storage_discovery() -> Result<()> {
+async fn failed_storage_request_does_not_populate_the_cache() -> Result<()> {
     let registry = MockServer::start().await;
     let storage = MockServer::start().await;
     redirect_to(format!("{}/layer?signature=secret", storage.uri()))
-        .expect(1)
+        .expect(2)
         .mount(&registry)
         .await;
     Mock::given(path("/layer"))
-        .respond_with(ResponseTemplate::new(429))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "60"))
+        .up_to_n_times(1)
         .expect(1)
         .mount(&storage)
         .await;
+    serve_ranges().expect(1).mount(&storage).await;
     let pull = Pull::new(&registry).await?;
-    for result in futures_util::future::join_all((0..16).map(|i| pull.read(i, 1))).await {
-        let error = result.err().context("expected storage throttling")?;
-        assert!(matches!(
-            error.downcast_ref::<OciDistributionError>(),
-            Some(OciDistributionError::ServerError { code: 429, .. })
-        ));
-        assert!(!format!("{error:?}").contains("secret"));
-    }
-    Ok(())
+    let error = pull.read(0, 4).await.err().context("expected throttling")?;
+    assert!(matches!(
+        error.downcast_ref::<OciDistributionError>(),
+        Some(OciDistributionError::ServerError { code: 429, .. })
+    ));
+    assert!(!format!("{error:?}").contains("secret"));
+    check_range(&pull, 0).await
 }
 
 #[tokio::test]
@@ -370,67 +312,6 @@ async fn require_content_range_only_for_redirected_reads() -> Result<()> {
         } else {
             assert!(matches!(result?, BlobResponse::Partial(_)));
         }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn retry_after_failed_refresh_reuses_the_new_url() -> Result<()> {
-    let registry = MockServer::start().await;
-    let storage = MockServer::start().await;
-    redirect_to(format!("{}/expired", storage.uri()))
-        .up_to_n_times(1)
-        .expect(1)
-        .mount(&registry)
-        .await;
-    Mock::given(path("/expired"))
-        .respond_with(ResponseTemplate::new(403))
-        .mount(&storage)
-        .await;
-    Mock::given(header_exists("authorization"))
-        .respond_with(ResponseTemplate::new(503))
-        .up_to_n_times(1)
-        .expect(1)
-        .mount(&registry)
-        .await;
-    redirect_to(format!("{}/layer", storage.uri()))
-        .expect(1)
-        .mount(&registry)
-        .await;
-    serve_ranges().expect(64).mount(&storage).await;
-
-    let pull = Pull::new(&registry).await?;
-    let error = pull
-        .read(0, 4)
-        .await
-        .err()
-        .context("expected refresh failure")?;
-    assert!(matches!(
-        error.downcast_ref::<OciDistributionError>(),
-        Some(OciDistributionError::ServerError { code: 503, .. })
-    ));
-    read_bytes(&pull).await
-}
-
-#[tokio::test]
-async fn respect_retry_after_across_independent_reads() -> Result<()> {
-    let registry = MockServer::start().await;
-    Mock::given(header_exists("authorization"))
-        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "60"))
-        .expect(1)
-        .mount(&registry)
-        .await;
-    let pull = Pull::new(&registry).await?;
-    for offset in [0, 4] {
-        let error = pull
-            .read(offset, 4)
-            .await
-            .err()
-            .context("expected throttling")?;
-        assert!(matches!(
-            error.downcast_ref::<OciDistributionError>(),
-            Some(OciDistributionError::ServerError { code: 429, .. })
-        ));
     }
     Ok(())
 }

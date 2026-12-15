@@ -20,7 +20,7 @@ use reqwest::{NoProxy, Proxy, RequestBuilder, Response, Url};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::Digest as _;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, trace, warn};
 
 pub use crate::blob::*;
@@ -316,7 +316,8 @@ pub struct Client {
     auth_store: Arc<RwLock<HashMap<String, RegistryAuth>>>,
     /// Token cache for the client
     pub tokens: TokenCache,
-    redirects: Arc<redirects::Cache>,
+    // Registry blob URL -> signed storage URL, shared only by clones of this client.
+    redirects: Arc<Mutex<HashMap<String, Url>>>,
     client: reqwest::Client,
     push_chunk_size: usize,
 }
@@ -2530,9 +2531,9 @@ pub struct ClientConfig {
     pub accept_invalid_certificates: bool,
 
     /// Reuse cross-origin redirects for bounded blob range reads. Defaults to false.
-    /// Use a fresh client per authenticated pull. Clones share signed URLs,
-    /// one refresh on storage 403, and throttling delays. Create another client
-    /// before switching credentials or starting an unrelated pull.
+    /// Use a fresh client per authenticated pull. Clones share signed URLs
+    /// for the client's lifetime. Expired URLs return the storage error to
+    /// the caller. Start a new client to resolve them again.
     pub cache_blob_redirects: bool,
 
     /// Use monolithic push for pushing blobs. Defaults to false
