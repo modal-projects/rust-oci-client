@@ -1,4 +1,6 @@
 //! OCI distribution client for fetching oci images from an OCI compliant remote store
+mod redirects;
+
 use std::collections::{BTreeMap, HashMap};
 use std::convert::TryFrom;
 use std::hash::Hash;
@@ -129,11 +131,20 @@ pub struct LayerDescriptor<'a> {
 pub trait AsLayerDescriptor {
     /// Convert the type to a LayerDescriptor reference
     fn as_layer_descriptor(&self) -> LayerDescriptor<'_>;
+
+    /// Expected blob length, when available from a manifest.
+    fn layer_size(&self) -> Option<i64> {
+        None
+    }
 }
 
 impl<T: AsLayerDescriptor> AsLayerDescriptor for &T {
     fn as_layer_descriptor(&self) -> LayerDescriptor<'_> {
         (*self).as_layer_descriptor()
+    }
+
+    fn layer_size(&self) -> Option<i64> {
+        (*self).layer_size()
     }
 }
 
@@ -147,6 +158,10 @@ impl AsLayerDescriptor for &str {
 }
 
 impl AsLayerDescriptor for &OciDescriptor {
+    fn layer_size(&self) -> Option<i64> {
+        Some(self.size)
+    }
+
     fn as_layer_descriptor(&self) -> LayerDescriptor<'_> {
         LayerDescriptor {
             digest: &self.digest,
@@ -301,6 +316,7 @@ pub struct Client {
     auth_store: Arc<RwLock<HashMap<String, RegistryAuth>>>,
     /// Token cache for the client
     pub tokens: TokenCache,
+    redirects: Arc<redirects::Cache>,
     client: reqwest::Client,
     push_chunk_size: usize,
 }
@@ -311,6 +327,7 @@ impl Default for Client {
             config: Arc::default(),
             auth_store: Arc::default(),
             tokens: TokenCache::new(DEFAULT_TOKEN_EXPIRATION_SECS),
+            redirects: Arc::default(),
             client: reqwest::Client::default(),
             push_chunk_size: PUSH_CHUNK_MAX_SIZE,
         }
@@ -359,6 +376,9 @@ impl TryFrom<ClientConfig> for Client {
             client_builder = client_builder.connect_timeout(timeout);
         }
 
+        if config.cache_blob_redirects {
+            client_builder = client_builder.referer(false).redirect(redirects::policy());
+        }
         client_builder = client_builder.user_agent(config.user_agent);
 
         if let Some(proxy_addr) = &config.https_proxy {
@@ -1489,29 +1509,24 @@ impl Client {
         offset: Option<u64>,
         length: Option<u64>,
     ) -> Result<Response> {
-        let layer = layer.as_layer_descriptor();
-        let url = self.to_v2_blob_url(image, layer.digest);
-
-        let mut request = RequestBuilderWrapper::from_client(self, |client| client.get(&url))
-            .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST)?
-            .apply_auth(image, RegistryOperation::Pull)
-            .await?
-            .into_request_builder();
-        if let (Some(off), Some(len)) = (offset, length) {
-            let end = (off + len).saturating_sub(1);
-            request = request.header(
-                RANGE,
-                HeaderValue::from_str(&format!("bytes={off}-{end}")).unwrap(),
-            );
-        } else if let Some(offset) = offset {
-            request = request.header(
-                RANGE,
-                HeaderValue::from_str(&format!("bytes={offset}-")).unwrap(),
-            );
+        let descriptor = layer.as_layer_descriptor();
+        let url = self.to_v2_blob_url(image, descriptor.digest);
+        // Keep explicit alternate URLs on the normal registry fallback path.
+        if self.config.cache_blob_redirects && descriptor.urls.as_ref().is_none_or(Vec::is_empty) {
+            if let (Some(offset), Some(length)) = (offset, length) {
+                return self
+                    .cached_range(image, &url, offset, length, layer.layer_size())
+                    .await;
+            }
         }
-        let mut response = request.send().await?;
 
-        if let Some(urls) = &layer.urls {
+        let range = offset.map(|start| match length {
+            Some(len) => format!("bytes={start}-{}", (start + len).saturating_sub(1)),
+            None => format!("bytes={start}-"),
+        });
+        let mut response = self.blob_get(&url, Some(image), range.as_deref()).await?;
+
+        if let Some(urls) = descriptor.urls {
             for url in urls {
                 if response.error_for_status_ref().is_ok() {
                     break;
@@ -1524,22 +1539,38 @@ impl Client {
                     // NOTE: we must not authenticate on additional URLs as those
                     // can be abused to leak credentials or tokens.  Please
                     // refer to CVE-2020-15157 for more information.
-                    request =
-                        RequestBuilderWrapper::from_client(self, |client| client.get(url.clone()))
-                            .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST)?
-                            .into_request_builder();
-                    if let Some(offset) = offset {
-                        request = request.header(
-                            RANGE,
-                            HeaderValue::from_str(&format!("bytes={offset}-")).unwrap(),
-                        );
-                    }
-                    response = request.send().await?
+                    let range = offset.map(|start| format!("bytes={start}-"));
+                    response = self.blob_get(url.as_str(), None, range.as_deref()).await?;
                 }
             }
         }
 
         Ok(response)
+    }
+
+    async fn blob_get(
+        &self,
+        url: &str,
+        auth: Option<&Reference>,
+        range: Option<&str>,
+    ) -> Result<Response> {
+        let request = RequestBuilderWrapper::from_client(self, |client| client.get(url));
+        let request = request.apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST)?;
+        let mut request = match auth {
+            Some(image) => request
+                .apply_auth(image, RegistryOperation::Pull)
+                .await?
+                .into_request_builder(),
+            None => request.into_request_builder(),
+        };
+        if let Some(range) = range {
+            request = request.header(RANGE, range);
+        }
+        let response = request.send().await;
+        if self.config.cache_blob_redirects {
+            return Ok(response.map_err(reqwest::Error::without_url)?);
+        }
+        Ok(response?)
     }
 
     /// Begins a session to push an image to registry in a monolithical way
@@ -2274,7 +2305,9 @@ async fn stream_from_response(
             "validate_registry_response should return an error for non-success status codes",
         ));
     }
-    let stream = response.bytes_stream().map_err(std::io::Error::other);
+    let stream = response
+        .bytes_stream()
+        .map_err(|e| std::io::Error::other(e.without_url()));
 
     let expected_layer_digest = layer.as_layer_descriptor().digest.to_string();
     let layer_digester = Digester::new(&expected_layer_digest)?;
@@ -2496,6 +2529,12 @@ pub struct ClientConfig {
     /// Accept invalid certificates. Defaults to false
     pub accept_invalid_certificates: bool,
 
+    /// Reuse cross-origin redirects for bounded blob range reads. Defaults to false.
+    /// Use a fresh client per authenticated pull. Clones share signed URLs,
+    /// one refresh on storage 403, and throttling delays. Create another client
+    /// before switching credentials or starting an unrelated pull.
+    pub cache_blob_redirects: bool,
+
     /// Use monolithic push for pushing blobs. Defaults to false
     pub use_monolithic_push: bool,
 
@@ -2574,6 +2613,7 @@ impl Default for ClientConfig {
             #[cfg(feature = "native-tls")]
             accept_invalid_hostnames: false,
             accept_invalid_certificates: false,
+            cache_blob_redirects: false,
             use_monolithic_push: false,
             tls_certs_only: Vec::new(),
             extra_root_certificates: Vec::new(),
