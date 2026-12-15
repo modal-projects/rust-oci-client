@@ -76,3 +76,4 @@ tempfile = "3.21"
 testcontainers = "0.28"
 tokio = { version = "1", features = ["macros", "fs", "rt-multi-thread"] }
 tokio-util = { version = "0.7", features = ["compat"] }
+wiremock = "0.6"

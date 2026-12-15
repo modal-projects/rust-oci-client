@@ -1363,7 +1363,7 @@ impl Client {
             let body = response.bytes().await?;
             return validate_registry_response(status, &body, &url);
         }
-        let mut stream = response.bytes_stream();
+        let mut stream = response.bytes_stream().map_err(reqwest::Error::without_url);
 
         let mut out = pin!(out);
 
@@ -1490,13 +1490,15 @@ impl Client {
         length: Option<u64>,
     ) -> Result<Response> {
         let layer = layer.as_layer_descriptor();
-        let url = self.to_v2_blob_url(image, layer.digest);
+        let registry_url = Url::parse(&self.to_v2_blob_url(image, layer.digest))
+            .map_err(|e| OciDistributionError::UrlParseError(e.to_string()))?;
 
-        let mut request = RequestBuilderWrapper::from_client(self, |client| client.get(&url))
-            .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST)?
-            .apply_auth(image, RegistryOperation::Pull)
-            .await?
-            .into_request_builder();
+        let mut request =
+            RequestBuilderWrapper::from_client(self, |client| client.get(registry_url.clone()))
+                .apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST)?
+                .apply_auth(image, RegistryOperation::Pull)
+                .await?
+                .into_request_builder();
         if let (Some(off), Some(len)) = (offset, length) {
             let end = (off + len).saturating_sub(1);
             request = request.header(
@@ -1509,7 +1511,7 @@ impl Client {
                 HeaderValue::from_str(&format!("bytes={offset}-")).unwrap(),
             );
         }
-        let mut response = request.send().await?;
+        let mut response = request.send().await.map_err(reqwest::Error::without_url)?;
 
         if let Some(urls) = &layer.urls {
             for url in urls {
@@ -1534,11 +1536,20 @@ impl Client {
                             HeaderValue::from_str(&format!("bytes={offset}-")).unwrap(),
                         );
                     }
-                    response = request.send().await?
+                    response = request.send().await.map_err(reqwest::Error::without_url)?
                 }
             }
         }
 
+        // Storage URLs and error bodies can contain signatures. Wait until all
+        // alternate locations have been tried and preserve direct registry errors.
+        if !response.status().is_success() && response.url() != &registry_url {
+            return Err(OciDistributionError::ServerError {
+                code: response.status().as_u16(),
+                url: registry_url.into(),
+                message: "blob request failed".into(),
+            });
+        }
         Ok(response)
     }
 
@@ -2274,7 +2285,9 @@ async fn stream_from_response(
             "validate_registry_response should return an error for non-success status codes",
         ));
     }
-    let stream = response.bytes_stream().map_err(std::io::Error::other);
+    let stream = response
+        .bytes_stream()
+        .map_err(|e| std::io::Error::other(e.without_url()));
 
     let expected_layer_digest = layer.as_layer_descriptor().digest.to_string();
     let layer_digester = Digester::new(&expected_layer_digest)?;
