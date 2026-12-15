@@ -1384,7 +1384,7 @@ impl Client {
             let body = response.bytes().await?;
             return validate_registry_response(status, &body, &url);
         }
-        let mut stream = response.bytes_stream();
+        let mut stream = response.bytes_stream().map_err(reqwest::Error::without_url);
 
         let mut out = pin!(out);
 
@@ -1511,21 +1511,26 @@ impl Client {
         length: Option<u64>,
     ) -> Result<Response> {
         let descriptor = layer.as_layer_descriptor();
-        let url = self.to_v2_blob_url(image, descriptor.digest);
+        let registry_url = Url::parse(&self.to_v2_blob_url(image, descriptor.digest))
+            .map_err(|e| OciDistributionError::UrlParseError(e.to_string()))?;
         // Keep explicit alternate URLs on the normal registry fallback path.
-        if self.config.cache_blob_redirects && descriptor.urls.as_ref().is_none_or(Vec::is_empty) {
-            if let (Some(offset), Some(length)) = (offset, length) {
-                return self
-                    .cached_range(image, &url, offset, length, layer.layer_size())
-                    .await;
+        let mut response = match (offset, length) {
+            (Some(start), Some(len))
+                if self.config.cache_blob_redirects
+                    && descriptor.urls.as_ref().is_none_or(Vec::is_empty) =>
+            {
+                self.cached_range(image, &registry_url, start, len, layer.layer_size())
+                    .await?
             }
-        }
-
-        let range = offset.map(|start| match length {
-            Some(len) => format!("bytes={start}-{}", (start + len).saturating_sub(1)),
-            None => format!("bytes={start}-"),
-        });
-        let mut response = self.blob_get(&url, Some(image), range.as_deref()).await?;
+            _ => {
+                let range = offset.map(|start| match length {
+                    Some(len) => format!("bytes={start}-{}", (start + len).saturating_sub(1)),
+                    None => format!("bytes={start}-"),
+                });
+                self.blob_get(&registry_url, Some(image), range.as_deref())
+                    .await?
+            }
+        };
 
         if let Some(urls) = descriptor.urls {
             for url in urls {
@@ -1541,21 +1546,30 @@ impl Client {
                     // can be abused to leak credentials or tokens.  Please
                     // refer to CVE-2020-15157 for more information.
                     let range = offset.map(|start| format!("bytes={start}-"));
-                    response = self.blob_get(url.as_str(), None, range.as_deref()).await?;
+                    response = self.blob_get(&url, None, range.as_deref()).await?;
                 }
             }
         }
 
+        // Storage URLs and error bodies can contain signatures. Wait until all
+        // alternate locations have been tried and preserve direct registry errors.
+        if !response.status().is_success() && response.url() != &registry_url {
+            return Err(OciDistributionError::ServerError {
+                code: response.status().as_u16(),
+                url: registry_url.into(),
+                message: "blob request failed".into(),
+            });
+        }
         Ok(response)
     }
 
     async fn blob_get(
         &self,
-        url: &str,
+        url: &Url,
         auth: Option<&Reference>,
         range: Option<&str>,
     ) -> Result<Response> {
-        let request = RequestBuilderWrapper::from_client(self, |client| client.get(url));
+        let request = RequestBuilderWrapper::from_client(self, |client| client.get(url.clone()));
         let request = request.apply_accept(MIME_TYPES_DISTRIBUTION_MANIFEST)?;
         let mut request = match auth {
             Some(image) => request
@@ -1567,11 +1581,7 @@ impl Client {
         if let Some(range) = range {
             request = request.header(RANGE, range);
         }
-        let response = request.send().await;
-        if self.config.cache_blob_redirects {
-            return Ok(response.map_err(reqwest::Error::without_url)?);
-        }
-        Ok(response?)
+        Ok(request.send().await.map_err(reqwest::Error::without_url)?)
     }
 
     /// Begins a session to push an image to registry in a monolithical way

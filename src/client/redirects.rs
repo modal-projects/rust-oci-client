@@ -21,7 +21,7 @@ impl Client {
     pub(super) async fn cached_range(
         &self,
         image: &Reference,
-        registry: &str,
+        registry: &Url,
         offset: u64,
         length: u64,
         size: Option<i64>,
@@ -32,28 +32,16 @@ impl Client {
             .ok_or_else(|| Error::SpecViolationError("invalid blob range".into()))?;
         let bounds = format!("{offset}-{}", end - 1);
         let range = format!("bytes={bounds}");
-        let registry = Url::parse(registry).map_err(|e| Error::UrlParseError(e.to_string()))?;
         let cached = self.redirects.lock().await.get(registry.as_str()).cloned();
         let response = match &cached {
-            Some(url) => self.blob_get(url.as_str(), None, Some(&range)).await?,
-            None => {
-                self.blob_get(registry.as_str(), Some(image), Some(&range))
-                    .await?
-            }
+            Some(url) => self.blob_get(url, None, Some(&range)).await?,
+            None => self.blob_get(registry, Some(image), Some(&range)).await?,
         };
 
         // Preserve registry response handling. A storage redirect must serve
         // the requested span of the manifest blob before we trust its bytes.
         if response.url().origin() == registry.origin() {
             return Ok(response);
-        }
-        // Storage error bodies and URLs can both contain signed credentials.
-        if !response.status().is_success() {
-            return Err(Error::ServerError {
-                code: response.status().as_u16(),
-                url: registry.to_string(),
-                message: "blob request failed".into(),
-            });
         }
         if response.status() == StatusCode::PARTIAL_CONTENT {
             let actual = response
@@ -72,7 +60,7 @@ impl Client {
                 self.redirects
                     .lock()
                     .await
-                    .insert(registry.into(), response.url().clone());
+                    .insert(registry.to_string(), response.url().clone());
             }
         }
         Ok(response)
