@@ -315,3 +315,64 @@ async fn require_content_range_only_for_redirected_reads() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn range_unit_is_case_insensitive() -> Result<()> {
+    let registry = MockServer::start().await;
+    let storage = MockServer::start().await;
+    redirect_to(format!("{}/layer", storage.uri()))
+        .expect(1)
+        .mount(&registry)
+        .await;
+    Mock::given(path("/layer"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "Bytes 0-3/256")
+                .set_body_bytes(vec![0, 1, 2, 3]),
+        )
+        .expect(2)
+        .mount(&storage)
+        .await;
+    let pull = Pull::new(&registry).await?;
+    check_range(&pull, 0).await?;
+    check_range(&pull, 0).await
+}
+
+#[tokio::test]
+async fn inconsistent_lengths_are_rejected_before_and_after_caching() -> Result<()> {
+    let registry = MockServer::start().await;
+    let storage = MockServer::start().await;
+    redirect_to(format!("{}/layer", storage.uri()))
+        .expect(2)
+        .mount(&registry)
+        .await;
+    for len in [3, 4, 5] {
+        Mock::given(path("/layer"))
+            .respond_with(
+                ResponseTemplate::new(206)
+                    .insert_header("content-range", "bytes 0-3/256")
+                    .set_body_bytes((0..len).collect::<Vec<u8>>()),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&storage)
+            .await;
+    }
+    let pull = Pull::new(&registry).await?;
+    for len in [3, 4, 5] {
+        if len == 4 {
+            check_range(&pull, 0).await?;
+        } else {
+            let error = pull
+                .read(0, 4)
+                .await
+                .err()
+                .context("accepted wrong length")?;
+            assert!(matches!(
+                error.downcast_ref::<OciDistributionError>(),
+                Some(OciDistributionError::SpecViolationError(_))
+            ));
+        }
+    }
+    Ok(())
+}

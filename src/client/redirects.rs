@@ -30,39 +30,64 @@ impl Client {
             .checked_add(length)
             .filter(|&end| length > 0 && size.is_none_or(|s| s >= 0 && end <= s as u64))
             .ok_or_else(|| Error::SpecViolationError("invalid blob range".into()))?;
-        let bounds = format!("{offset}-{}", end - 1);
-        let range = format!("bytes={bounds}");
+        let range = format!("bytes={offset}-{}", end - 1);
         let cached = self.redirects.lock().await.get(registry.as_str()).cloned();
         let response = match &cached {
             Some(url) => self.blob_get(url, None, Some(&range)).await?,
             None => self.blob_get(registry, Some(image), Some(&range)).await?,
         };
 
-        // Preserve registry response handling. A storage redirect must serve
-        // the requested span of the manifest blob before we trust its bytes.
-        if response.url().origin() == registry.origin() {
+        // A direct registry response or a full download follows the usual blob path.
+        if response.url().origin() == registry.origin()
+            || response.status() != StatusCode::PARTIAL_CONTENT
+        {
             return Ok(response);
         }
-        if response.status() == StatusCode::PARTIAL_CONTENT {
-            let actual = response
-                .headers()
-                .get(CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.strip_prefix("bytes "))
-                .and_then(|s| s.split_once('/'));
-            if !matches!(actual, Some((span, total)) if span == bounds && size.is_none_or(|s| total.parse() == Ok(s)))
-            {
-                return Err(Error::SpecViolationError(
-                    "unexpected blob content range".into(),
-                ));
-            }
-            if cached.is_none() {
-                self.redirects
-                    .lock()
-                    .await
-                    .insert(registry.to_string(), response.url().clone());
-            }
+        validate_content_range(&response, offset..end, size)?;
+        if cached.is_none() {
+            self.redirects
+                .lock()
+                .await
+                .insert(registry.to_string(), response.url().clone());
         }
         Ok(response)
     }
+}
+
+fn validate_content_range(
+    response: &Response,
+    requested: std::ops::Range<u64>,
+    size: Option<i64>,
+) -> Result<()> {
+    let invalid = || Error::SpecViolationError("unexpected blob content range".into());
+    let (unit, range) = response
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .ok_or_else(invalid)?;
+    let (span, total) = range.split_once('/').ok_or_else(invalid)?;
+    let (first, last) = span.split_once('-').ok_or_else(invalid)?;
+    if !unit.eq_ignore_ascii_case("bytes")
+        || first.parse() != Ok(requested.start)
+        || last.parse() != Ok(requested.end - 1)
+    {
+        return Err(invalid());
+    }
+    // A wildcard total cannot confirm a known descriptor size.
+    if total != "*" || size.is_some() {
+        let total = total.parse::<u64>().map_err(|_| invalid())?;
+        if total < requested.end || size.is_some_and(|s| total != s as u64) {
+            return Err(invalid());
+        }
+    }
+    if response
+        .content_length()
+        .is_some_and(|n| n != requested.end - requested.start)
+    {
+        return Err(Error::SpecViolationError(
+            "unexpected blob content length".into(),
+        ));
+    }
+    Ok(())
 }

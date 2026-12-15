@@ -2542,8 +2542,9 @@ pub struct ClientConfig {
 
     /// Reuse cross-origin redirects for bounded blob range reads. Defaults to false.
     /// Use a fresh client per authenticated pull. Clones share signed URLs
-    /// for the client's lifetime. Expired URLs return the storage error to
-    /// the caller. Start a new client to resolve them again.
+    /// for the client's lifetime. Start a new client to resolve expired URLs.
+    /// Enabling this also disables Referer and rejects redirects with user
+    /// credentials or an HTTPS downgrade for all requests on this client.
     pub cache_blob_redirects: bool,
 
     /// Use monolithic push for pushing blobs. Defaults to false
